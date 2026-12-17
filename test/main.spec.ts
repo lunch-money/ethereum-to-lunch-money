@@ -1,8 +1,9 @@
 import { assert } from 'chai';
 import sinon from 'sinon';
-import { AbstractProvider } from 'ethers';
+import { AbstractProvider, ethers } from 'ethers';
 
 import { createEthereumWalletClient, EtherscanProvider } from '../src/client.js';
+import EthereumInitializationService, { type INTEGRATIONS } from '../src/ethereum_init.js';
 
 enum chainIds {
   'mainnet' = 1,
@@ -241,6 +242,232 @@ describe('EtherscanProvider', () => {
         assert.instanceOf(error, Error);
         assert.match((error as Error).message, /Etherscan V2 API error/);
       }
+    });
+  });
+});
+
+describe('EthereumInitializationService', () => {
+  const KEYS = {
+    ALCHEMY_API_KEY: 'alchemy-secret-key-1111',
+    INFURA_API_KEY: 'infura-secret-key-2222',
+    MORALIS_API_KEY: 'moralis-secret-key-3333',
+    ETHERSCAN_API_KEY: 'etherscan-secret-key-4444',
+  };
+  const ENV_NAMES = [...Object.keys(KEYS), 'DEBUG_ETHEREUM', 'DEBUG_ETHEREUM_FAIL_ON_ERROR', 'DYNO'];
+  let savedEnv: Record<string, string | undefined>;
+  let alchemyBalance: sinon.SinonStub;
+  let infuraBalance: sinon.SinonStub;
+
+  const okFetch = () =>
+    sinon.stub().callsFake(async (url: string) => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      json: async () => ({ status: '1', message: 'OK', result: url.includes('etherscan') ? '1' : [] }),
+    }));
+
+  const makeIntegrations = () =>
+    ({
+      ethereum: { initialized: false, walletClient: null, serviceProviderInfo: [], walletProviderInfo: [] },
+    }) as unknown as INTEGRATIONS;
+
+  const makeService = (fetchFn: unknown = okFetch(), integrations = makeIntegrations()) => {
+    const logs: string[] = [];
+    const debugLogs: string[] = [];
+    const service = new EthereumInitializationService(integrations, (m) => debugLogs.push(m), {
+      retryDelaysMs: [0, 0],
+      revalidateCooldownMs: 0,
+      fetchFn: fetchFn as never,
+      logInfo: (m) => logs.push(m),
+    });
+    return { service, integrations, logs, debugLogs };
+  };
+
+  const parseSummary = (logs: string[]) => {
+    assert.equal(logs.length, 1, 'exactly one summary line per boot');
+    assert.match(logs[0], /^\[ethereum-init\] \{/);
+    return JSON.parse(logs[0].replace('[ethereum-init] ', ''));
+  };
+
+  const assertNoKeyMaterial = (...texts: string[]) => {
+    for (const text of texts) {
+      for (const key of Object.values(KEYS)) {
+        assert.notInclude(text, key);
+        assert.notInclude(text, key.slice(0, 4) + '*');
+        assert.notInclude(text, key.slice(-4));
+      }
+    }
+  };
+
+  beforeEach(() => {
+    savedEnv = Object.fromEntries(ENV_NAMES.map((n) => [n, process.env[n]]));
+    Object.assign(process.env, KEYS);
+    delete process.env.DEBUG_ETHEREUM;
+    delete process.env.DEBUG_ETHEREUM_FAIL_ON_ERROR;
+    process.env.DYNO = 'worker.1';
+    alchemyBalance = sinon.stub(ethers.AlchemyProvider.prototype, 'getBalance').resolves(BigInt(1));
+    infuraBalance = sinon.stub(ethers.InfuraProvider.prototype, 'getBalance').resolves(BigInt(1));
+    sinon.stub(ethers.AlchemyProvider.prototype, 'getNetwork').resolves({ name: 'mainnet' } as never);
+    sinon.stub(ethers.InfuraProvider.prototype, 'getNetwork').resolves({ name: 'mainnet' } as never);
+    sinon.stub(console, 'log');
+  });
+
+  afterEach(() => {
+    sinon.restore();
+    for (const [name, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  describe('when all RPC providers fail', () => {
+    it('falls back to the public provider but still uses the Moralis and Etherscan keys', async () => {
+      const urlWithKey = `missing response (request={"url":"https://eth-mainnet.g.alchemy.com/v2/${KEYS.ALCHEMY_API_KEY}"})`;
+      alchemyBalance.rejects(new Error(urlWithKey));
+      infuraBalance.rejects(new Error(`server response 500 for ${KEYS.INFURA_API_KEY}`));
+      const { service, integrations, logs, debugLogs } = makeService();
+
+      await service.initialize();
+
+      const eth = integrations.ethereum;
+      assert.isTrue(eth.initialized);
+      assert.isOk(eth.walletClient);
+      assert.deepEqual(eth.serviceProviderInfo, []);
+      assert.sameMembers(
+        eth.walletProviderInfo.map((p) => p.name),
+        ['Moralis', 'Etherscan'],
+      );
+      const summary = parseSummary(logs);
+      assert.isTrue(summary.publicProviderFallback);
+      assert.equal(summary.dyno, 'worker.1');
+      assert.deepEqual(summary.selectedWalletApis.sort(), ['Etherscan', 'Moralis']);
+      const failed = summary.providers.filter((p: { status: string }) => p.status === 'FAILED');
+      assert.sameMembers(
+        failed.map((p: { name: string }) => p.name),
+        ['Alchemy', 'Infura'],
+      );
+      assert.isTrue(failed.every((p: { reason: string }) => p.reason && p.reason.length > 0));
+      assertNoKeyMaterial(logs.join('\n'), debugLogs.join('\n'));
+    });
+
+    it('emits the summary without DEBUG_ETHEREUM set', async () => {
+      alchemyBalance.rejects(new Error('boom'));
+      infuraBalance.rejects(new Error('boom'));
+      const { service, logs } = makeService();
+      assert.isUndefined(process.env.DEBUG_ETHEREUM);
+      await service.initialize();
+      assert.equal(logs.length, 1);
+    });
+  });
+
+  describe('when one provider fails', () => {
+    it('continues with the working provider and reports the failure reason', async () => {
+      infuraBalance.rejects(new Error('server response 429 Too Many Requests'));
+      const { service, integrations, logs } = makeService();
+
+      await service.initialize();
+
+      assert.deepEqual(
+        integrations.ethereum.serviceProviderInfo.map((p) => p.name),
+        ['Alchemy'],
+      );
+      const summary = parseSummary(logs);
+      assert.isFalse(summary.publicProviderFallback);
+      assert.deepEqual(summary.selectedServiceProviders, ['Alchemy']);
+      const infura = summary.providers.find((p: { name: string }) => p.name === 'Infura');
+      assert.equal(infura.status, 'FAILED');
+      assert.equal(infura.reason, 'Rate limit exceeded - try again later');
+    });
+  });
+
+  describe('when a provider fails transiently and then recovers', () => {
+    it('retries at startup and does not fall back to the public provider', async () => {
+      alchemyBalance.onFirstCall().rejects(new Error('server response 503')).onSecondCall().resolves(BigInt(1));
+      infuraBalance.onFirstCall().rejects(new Error('timeout')).onSecondCall().resolves(BigInt(1));
+      const { service, integrations, logs } = makeService();
+
+      await service.initialize();
+
+      assert.sameMembers(
+        integrations.ethereum.serviceProviderInfo.map((p) => p.name),
+        ['Alchemy', 'Infura'],
+      );
+      const summary = parseSummary(logs);
+      assert.isFalse(summary.publicProviderFallback);
+      assert.equal(summary.providers.find((p: { name: string }) => p.name === 'Alchemy').attempts, 2);
+    });
+
+    it('does not retry authentication failures', async () => {
+      alchemyBalance.rejects(new Error('server response 401 Unauthorized'));
+      const { service } = makeService();
+      await service.initialize();
+      assert.equal(alchemyBalance.callCount, 1);
+    });
+
+    it('re-validates after boot and swaps in the recovered provider', async () => {
+      alchemyBalance.rejects(new Error('server response 503'));
+      infuraBalance.rejects(new Error('server response 503'));
+      const { service, integrations, logs } = makeService();
+      await service.initialize();
+      assert.deepEqual(integrations.ethereum.serviceProviderInfo, []);
+
+      alchemyBalance.reset();
+      alchemyBalance.resolves(BigInt(1));
+      const swapped = await service.revalidate();
+
+      assert.isTrue(swapped);
+      assert.deepEqual(
+        integrations.ethereum.serviceProviderInfo.map((p) => p.name),
+        ['Alchemy'],
+      );
+      assert.equal(logs.length, 2);
+      assert.equal(JSON.parse(logs[1].replace('[ethereum-init] ', '')).trigger, 'revalidation');
+    });
+
+    it('re-validates lazily when a live call fails while degraded', async () => {
+      alchemyBalance.rejects(new Error('server response 503'));
+      infuraBalance.rejects(new Error('server response 503'));
+      const { service, integrations } = makeService();
+      await service.initialize();
+      const revalidate = sinon.stub(service, 'revalidate').resolves(false);
+      (service as unknown as { innerClient: unknown }).innerClient = {
+        getBalances: sinon.stub().rejects(new Error('live call failed')),
+      };
+
+      let thrown: Error | undefined;
+      try {
+        await integrations.ethereum.walletClient.getBalances(TEST_WALLET, NEGLIGIBLE_BALANCE_THRESHOLD);
+      } catch (error) {
+        thrown = error as Error;
+      }
+
+      assert.equal(thrown?.message, 'live call failed');
+      assert.isTrue(revalidate.calledOnce);
+    });
+  });
+
+  describe('when a provider test is rejected', () => {
+    it('reports it as FAILED with a reason instead of returning the raw error', async () => {
+      const fetchFn = sinon.stub().rejects(new Error(`network down ${KEYS.MORALIS_API_KEY}`));
+      const { service, integrations, logs } = makeService(fetchFn);
+
+      await service.initialize();
+
+      const summary = parseSummary(logs);
+      const moralis = summary.providers.find((p: { name: string }) => p.name === 'Moralis');
+      assert.equal(moralis.status, 'FAILED');
+      assert.equal(moralis.reason, 'Network connection error');
+      assert.deepEqual(integrations.ethereum.walletProviderInfo, []);
+      assertNoKeyMaterial(logs.join('\n'));
+    });
+
+    it('wrapPromise converts a rejection into a FAILED ProviderInfo', async () => {
+      const { service } = makeService();
+      const wrap = (
+        service as unknown as { wrapPromise: (p: Promise<never>, n: string, t: string) => Promise<unknown> }
+      ).wrapPromise;
+      const result = await wrap.call(service, Promise.reject(new Error('kaboom')), 'Thing', 'API Provider');
+      assert.deepInclude(result as object, { name: 'Thing', type: 'API Provider', status: 'FAILED', error: 'kaboom' });
     });
   });
 });
