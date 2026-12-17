@@ -246,7 +246,10 @@ class EthereumInitializationService {
   }
 
   private hasRetestableFailure(results: ProviderInfo[]): boolean {
-    return results.some((r) => r.status === 'FAILED' && !r.error?.startsWith('Missing required'));
+    // Missing keys and rejected keys (401/403) will not recover on their own, so re-testing them is pointless.
+    return results.some(
+      (r) => r.status === 'FAILED' && !r.error?.startsWith('Missing required') && this.isRetryable(r.error),
+    );
   }
 
   // Preserves DEBUG_ETHEREUM_FAIL_ON_ERROR: exit when any configured or required provider or key failed.

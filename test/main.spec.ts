@@ -404,6 +404,26 @@ describe('EthereumInitializationService', () => {
       assert.equal(alchemyBalance.callCount, 1);
     });
 
+    it('does not treat a permanently rejected key as degraded, so it never triggers re-validation', async () => {
+      const fetchFn = sinon
+        .stub()
+        .resolves({ ok: false, status: 401, statusText: 'Unauthorized', json: async () => ({}) });
+      const { service, integrations } = makeService(fetchFn);
+      await service.initialize();
+      const revalidate = sinon.stub(service, 'revalidate').resolves(false);
+      (service as unknown as { innerClient: unknown }).innerClient = {
+        getBalances: sinon.stub().rejects(new Error('live call failed')),
+      };
+
+      try {
+        await integrations.ethereum.walletClient.getBalances(TEST_WALLET, NEGLIGIBLE_BALANCE_THRESHOLD);
+      } catch {
+        // expected
+      }
+
+      assert.isTrue(revalidate.notCalled);
+    });
+
     it('re-validates after boot and swaps in the recovered provider', async () => {
       alchemyBalance.rejects(new Error('server response 503'));
       infuraBalance.rejects(new Error('server response 503'));
