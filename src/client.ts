@@ -224,19 +224,6 @@ export const createEthereumWalletClient = (
           }
         }),
       );
-
-      // Initialize any wallet API providers
-      for (const walletKeyInfo of walletAPIProviderInfo) {
-        if (walletKeyInfo.type === 'API Provider') {
-          if (walletKeyInfo.name === 'Etherscan' && walletKeyInfo.apiKey) {
-            etherscanProvider = new EtherscanProvider(walletKeyInfo.apiKey);
-          } else if (walletKeyInfo.name === 'Moralis' && walletKeyInfo.apiKey) {
-            moralisProvider = new MoralisProvider(walletKeyInfo.apiKey);
-          }
-        } else {
-          throw new Error(`Invalid wallet API provider: ${walletKeyInfo.name} passed to createEthereumWalletClient`);
-        }
-      }
     } else {
       // Create a wallet using the quorum of free service providers
       const publicProvider = ethers.getDefaultProvider();
@@ -255,6 +242,21 @@ export const createEthereumWalletClient = (
           },
         },
       ]);
+    }
+
+    // Wallet API providers (Etherscan, Moralis) do not depend on the RPC providers,
+    // so they are used even when only the public provider is available.
+    // Initialize any wallet API providers
+    for (const walletKeyInfo of walletAPIProviderInfo) {
+      if (walletKeyInfo.type === 'API Provider') {
+        if (walletKeyInfo.name === 'Etherscan' && walletKeyInfo.apiKey) {
+          etherscanProvider = new EtherscanProvider(walletKeyInfo.apiKey);
+        } else if (walletKeyInfo.name === 'Moralis' && walletKeyInfo.apiKey) {
+          moralisProvider = new MoralisProvider(walletKeyInfo.apiKey);
+        }
+      } else {
+        throw new Error(`Invalid wallet API provider: ${walletKeyInfo.name} passed to createEthereumWalletClient`);
+      }
     }
   } catch (error) {
     throw new Error(`Error creating Ethereum wallet client: ${error instanceof Error ? error.message : String(error)}`);
